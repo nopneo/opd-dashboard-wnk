@@ -31,6 +31,7 @@ from flask import (Flask, jsonify, redirect, render_template, request, send_file
                    url_for)
 
 import bms_session
+import hosxp_gate
 import charts
 import check
 from cache import TTLCache
@@ -76,6 +77,11 @@ _PREFIX_RE = re.compile(r"(/[A-Za-z0-9_-]+)+/?")
 app = Flask(__name__)
 app.wsgi_app = PrefixMiddleware(app.wsgi_app)
 app.jinja_env.globals.update(smooth_path=charts.smooth_path, nice_max=charts.nice_max)
+#: หน้ารายเคส (/cases /flow /check) ใน รพ. ต้อง login ด้วยชื่อ/รหัส HOSxP · OPD_HOSXP_LOGIN=0 เพื่อปิด
+#: ต้องตั้ง OPD_SECRET_KEY (สุ่มยาว ๆ) ไม่งั้นหน้าเหล่านี้ปิด (503)
+hosxp_gate.init(app, fetch_one=lambda sql, args: db.fetch_one(sql, args), from_lan=lambda: _from_lan(),
+                secret_key=os.getenv("OPD_SECRET_KEY", ""), cookie_name="opd_session", title="OPD Dashboard",
+                enabled=os.getenv("OPD_HOSXP_LOGIN", "1") == "1")
 #: เวอร์ชันของแอป — แสดงที่ท้ายหน้าและคู่มือ (ประวัติการแก้ไขอยู่ใน CHANGELOG.md)
 VERSION = "1.4.2"
 #: ผู้พัฒนา — แสดงท้ายทุกหน้าและในคู่มือ (ทุกโรงพยาบาลที่ติดตั้ง) แก้ทับได้ด้วย env OPD_DEV_CONTACT
@@ -408,6 +414,7 @@ def _security_headers(resp):
 
 
 @app.route("/cases")
+@hosxp_gate.login_required
 def cases_page():
     """ดูรายเคส (drill down) จากบล็อกบนแดชบอร์ด"""
     if not _drilldown_allowed():
@@ -463,6 +470,7 @@ def help_pdf():
 
 
 @app.route("/check")
+@hosxp_gate.login_required
 def check_page():
     """ตรวจความพร้อมของข้อมูล — คอลัมน์เวลาใน service_time มีข้อมูลแค่ไหน (ค่าเริ่มต้น 7 วันล่าสุด)"""
     if not _drilldown_allowed():
@@ -504,6 +512,7 @@ def _flow_layout():
 
 
 @app.route("/flow")
+@hosxp_gate.login_required
 def flow_page():
     """ผังผู้ป่วย OPD แบบ 2.5D — เล่นย้อนหลังรายวัน หรือโหมดสด (วันนี้)
     เป็นข้อมูลรายเคส (ทุก visit ของวัน) → เปิดได้เฉพาะเครื่องใน รพ. เหมือน /cases (privacy.py)"""
@@ -516,6 +525,7 @@ def flow_page():
 
 
 @app.route("/api/flow.json")
+@hosxp_gate.login_required
 def api_flow():
     if not _drilldown_allowed():
         return {"error": "ข้อมูลรายเคส — เปิดได้เฉพาะเครื่องในเครือข่ายของโรงพยาบาล"}, 403
