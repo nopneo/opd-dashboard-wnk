@@ -1,0 +1,104 @@
+"""หน้ารายเคสใน รพ. ต้อง login ด้วยชื่อ/รหัส HOSxP — ตรวจสดทุกครั้ง · ผู้ใช้ HOSxP ทุกคนที่ไม่ถูกปิด"""
+import hashlib
+import re
+
+import pytest
+
+import app as app_mod
+import db
+import hosxp_gate
+
+HPW = "hos1234"
+LAN = {"REMOTE_ADDR": "192.168.1.20"}
+
+
+def _md5(s):
+    return hashlib.md5(s.encode("tis-620")).hexdigest()
+
+
+@pytest.fixture
+def hx(fake_db, monkeypatch):
+    accounts = {"nurse1": (_md5(HPW), "N"), "ADMIN": (_md5(HPW), "N"), "old": (_md5(HPW), "Y")}
+    calls = []
+
+    def fetch_one(sql, args=None):
+        if "opduser" not in sql:
+            return {}
+        calls.append(args)
+        k = next((k for k in accounts if k.lower() == args[0].lower()), None)
+        return {"u": k, "h": accounts[k][0], "d": accounts[k][1]} if k else {}
+    monkeypatch.setattr(db, "fetch_one", fetch_one)
+    gate = app_mod.app.extensions["hosxp_gate"]
+    monkeypatch.setitem(gate, "enabled", True)
+    monkeypatch.setitem(gate, "ready", True)
+    monkeypatch.setattr(app_mod.app, "secret_key", "test-secret")
+    monkeypatch.setattr(hosxp_gate, "_fails", {})
+    monkeypatch.delenv("OPD_PUBLIC_DRILLDOWN", raising=False)
+    app_mod.app.config["TESTING"] = True
+    return accounts, calls
+
+
+def _login(c, user, pw, nxt="/cases"):
+    html = c.get("/login?next=" + nxt, environ_base=LAN).get_data(as_text=True)
+    tok = re.search(r'name="csrf" value="([^"]+)"', html).group(1)
+    return c.post("/login", data={"csrf": tok, "username": user, "password": pw, "next": nxt}, environ_base=LAN)
+
+
+@pytest.mark.parametrize("url", ["/cases", "/check", "/flow"])
+def test_lan_needs_login(hx, url):
+    r = app_mod.app.test_client().get(url, environ_base=LAN)
+    assert r.status_code == 302 and "/login" in r.headers["Location"]
+
+
+def test_api_flow_needs_login(hx):
+    assert app_mod.app.test_client().get("/api/flow.json", environ_base=LAN).status_code == 401
+
+
+def test_hosxp_login_opens_cases_and_logout(hx):
+    c = app_mod.app.test_client()
+    r = _login(c, "nurse1", HPW)
+    assert r.status_code == 302 and r.headers["Location"].endswith("/cases")
+    page = c.get("/cases", environ_base=LAN)
+    assert page.status_code == 200 and "nurse1" in page.get_data(as_text=True)
+    tok = re.search(r'name="csrf" value="([^"]+)"', page.get_data(as_text=True)).group(1)
+    c.post("/logout", data={"csrf": tok}, environ_base=LAN)
+    assert c.get("/cases", environ_base=LAN).status_code == 302
+
+
+@pytest.mark.parametrize("user, pw", [("nurse1", "wrong"), ("old", HPW), ("admin", HPW), ("nobody", HPW)])
+def test_refused(hx, user, pw):
+    c = app_mod.app.test_client()
+    assert _login(c, user, pw).status_code == 200
+    assert c.get("/cases", environ_base=LAN).status_code == 302
+
+
+def test_dashboard_stays_open(hx):
+    assert app_mod.app.test_client().get("/", environ_base=LAN).status_code == 200
+
+
+def test_login_refused_outside(hx):
+    r = app_mod.app.test_client().get("/login", environ_base={"REMOTE_ADDR": "203.0.113.9"})
+    assert r.status_code == 403 and hx[1] == []
+
+
+def test_no_secret_key_closes_pages(hx, monkeypatch):
+    monkeypatch.setitem(app_mod.app.extensions["hosxp_gate"], "ready", False)
+    assert app_mod.app.test_client().get("/cases", environ_base=LAN).status_code == 503
+
+
+def test_throttle(hx):
+    c = app_mod.app.test_client()
+    for _ in range(hosxp_gate.MAX_FAILS):
+        _login(c, "nurse1", "wrong")
+    assert _login(c, "nurse1", HPW).status_code == 429
+
+
+@pytest.mark.parametrize("nxt", ["//evil.example/x", "https://evil.example/", "/\evil"])
+def test_next_is_local_only(hx, nxt):
+    r = _login(app_mod.app.test_client(), "nurse1", HPW, nxt)
+    assert r.status_code == 302 and r.headers["Location"] in ("/", "http://localhost/")
+
+
+def test_csrf_required(hx):
+    r = app_mod.app.test_client().post("/login", data={"username": "nurse1", "password": HPW}, environ_base=LAN)
+    assert r.status_code == 400
