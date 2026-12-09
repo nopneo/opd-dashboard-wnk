@@ -32,6 +32,7 @@ from flask import (Flask, jsonify, redirect, render_template, request, send_file
 
 import bms_session
 import hosxp_gate
+import login_notify
 import charts
 import check
 from cache import TTLCache
@@ -81,7 +82,20 @@ app.jinja_env.globals.update(smooth_path=charts.smooth_path, nice_max=charts.nic
 #: ต้องตั้ง OPD_SECRET_KEY (สุ่มยาว ๆ) ไม่งั้นหน้าเหล่านี้ปิด (503)
 hosxp_gate.init(app, fetch_one=lambda sql, args: db.fetch_one(sql, args), from_lan=lambda: _from_lan(),
                 secret_key=os.getenv("OPD_SECRET_KEY", ""), cookie_name="opd_session", title="OPD Dashboard",
-                enabled=os.getenv("OPD_HOSXP_LOGIN", "1") == "1")
+                enabled=os.getenv("OPD_HOSXP_LOGIN", "1") == "1",
+                events=lambda kind, user, ip: login_notify.record(kind, user, ip, via="hosxp",
+                                                                   admin=login_notify.listed_admin(user)),
+                client_ip=lambda: _client_ip())
+#: แจ้งเตือนการเข้าระบบเข้ากลุ่ม LINE (MOPH Notify) — ตั้งค่าที่ /notify (ปิดไว้เป็นค่าเริ่มต้น)
+#: เปิดหน้าตั้งค่าได้: ชื่อผู้ใช้ HOSxP ใน OPD_NOTIFY_ADMINS · เฉพาะเครื่องใน รพ. · เก็บค่าที่ OPD_DATA_DIR (ค่าเริ่มต้น ./data)
+def _hosxp_has(name):
+    row = db.fetch_one("select loginname as u from opduser where loginname = %s limit 1", (name,))
+    return str(row.get("u") or "") == name
+
+
+login_notify.init(app, data_dir=os.getenv("OPD_DATA_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"),
+                  title="OPD Dashboard", current_user=hosxp_gate.current_user, from_lan=lambda: _from_lan(),
+                  admins=lambda: os.getenv("OPD_NOTIFY_ADMINS", ""), known_user=_hosxp_has)
 #: เวอร์ชันของแอป — แสดงที่ท้ายหน้าและคู่มือ (ประวัติการแก้ไขอยู่ใน CHANGELOG.md)
 VERSION = "1.4.2"
 #: ผู้พัฒนา — แสดงท้ายทุกหน้าและในคู่มือ (ทุกโรงพยาบาลที่ติดตั้ง) แก้ทับได้ด้วย env OPD_DEV_CONTACT
@@ -295,6 +309,15 @@ def _private(ip):
     if getattr(ip, "ipv4_mapped", None):
         ip = ip.ipv4_mapped
     return any(ip in net for net in PRIVATE_NETS) or any(ip in net for net in LAN_NETS)
+
+
+def _client_ip():
+    """IP ผู้ใช้จริงหลัง Apache (ค่าท้ายสุดของ X-Forwarded-For ที่ Apache ต่อท้ายเอง) — ใช้นับรหัสผิด/บันทึก/แจ้งเตือน"""
+    peer = request.remote_addr
+    if peer not in TRUSTED_PROXIES:
+        return peer
+    xff = [x.strip() for x in request.headers.get("X-Forwarded-For", "").split(",") if x.strip()]
+    return xff[-1] if xff else peer
 
 
 def _from_lan():
